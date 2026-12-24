@@ -24,12 +24,12 @@ function joinPath(basePathname: string, requestPathname: string): string {
 	return `${base}${path}`;
 }
 
-function headersToText(headers: Headers): string {
-	const lines: string[] = [];
+function formatLog(startLine: string, headers: Headers, body: string): string {
+	const lines = [startLine];
 	for (const [key, value] of headers.entries()) {
 		lines.push(`${key}: ${value}`);
 	}
-	return `${lines.join('\n')}\n`;
+	return [...lines, '', body].join('\r\n');
 }
 
 async function sha256Base64Url(input: string): Promise<string> {
@@ -47,8 +47,6 @@ async function bodyToText(body: ArrayBuffer | null): Promise<string> {
 }
 
 async function putLogFile(bucket: R2Bucket, key: string, contents: string): Promise<void> {
-	if (new TextEncoder().encode(contents).byteLength === 0) return;
-
 	await bucket.put(key, contents, {
 		httpMetadata: { contentType: 'text/plain; charset=utf-8' },
 	});
@@ -87,20 +85,14 @@ async function writeRequestLogs(params: {
 	request: Request;
 }): Promise<void> {
 	const { bucket, prefix, request } = params;
-
-	const reqHeadersText = [
-		`${request.method} ${request.url}`,
-		headersToText(request.headers).trimEnd(),
-		'',
-	].join('\n');
-
 	const reqBodyBytes = await request.arrayBuffer().catch(() => null);
 	const reqBodyText = await bodyToText(reqBodyBytes);
 
-	await Promise.all([
-		putLogFile(bucket, `${prefix}/request-headers.txt`, reqHeadersText),
-		putLogFile(bucket, `${prefix}/request-body.txt`, reqBodyText),
-	]);
+	await putLogFile(
+		bucket,
+		`${prefix}/request.txt`,
+		formatLog(`${request.method} ${request.url}`, request.headers, reqBodyText),
+	);
 }
 
 async function writeResponseLogs(params: {
@@ -109,20 +101,14 @@ async function writeResponseLogs(params: {
 	response: Response;
 }): Promise<void> {
 	const { bucket, prefix, response } = params;
-
-	const respHeadersText = [
-		`${response.status} ${response.statusText}`.trimEnd(),
-		headersToText(response.headers).trimEnd(),
-		'',
-	].join('\n');
-
 	const respBodyBytes = await response.arrayBuffer().catch(() => null);
 	const respBodyText = await bodyToText(respBodyBytes);
 
-	await Promise.all([
-		putLogFile(bucket, `${prefix}/response-headers.txt`, respHeadersText),
-		putLogFile(bucket, `${prefix}/response-body.txt`, respBodyText),
-	]);
+	await putLogFile(
+		bucket,
+		`${prefix}/response.txt`,
+		formatLog(`${response.status} ${response.statusText}`.trimEnd(), response.headers, respBodyText),
+	);
 }
 
 export default {
