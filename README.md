@@ -10,23 +10,27 @@ Cloudflare Worker that forwards incoming HTTP requests to an upstream API and wr
 - When `ERROR_PERCENTAGE` triggers an injected error, still forwards the request
   and logs the original upstream response, but returns status `500` with the
   upstream headers and `Internal Server Error` instead of the upstream body.
-- Asynchronously stores up to four non-empty text logs in R2 for each request.
-  Request logs are written while the upstream call is in progress; response logs
-  are written as soon as the upstream response is available:
-  - `request-headers.txt`
-  - `request-body.txt`
-  - `response-headers.txt`
-  - `response-body.txt`
-  Empty logs are skipped rather than written as zero-byte objects.
+- Asynchronously stores one request log and one response log in R2 for each
+  completed exchange. The request log is written while the upstream call is in
+  progress; the response log is written when the upstream response is available.
+  Each file contains a start line and headers, a blank line, then the
+  UTF-8-decoded body (which may be empty):
+  - `request.txt`
+  - `response.txt`
+
+The files use CRLF between the start line and headers and before the body.
+They reconstruct HTTP-style text rather than preserving the original wire
+representation. Existing objects using the previous four filenames are not
+modified and remain available until their bucket lifecycle deletes them.
 
 Each log set is written under a deterministic prefix based on request path + timestamp + URL hash.
 The timestamp uses UTC ISO 8601 with colons replaced by hyphens for URL-friendly keys, preserving milliseconds:
-`api/2026-10-03T00-45-16.895Z_<url-hash>/request-headers.txt`.
+`api/2026-10-03T00-45-16.895Z_<url-hash>/request.txt`.
 
 When `LOG_PATH_HEADER` is configured and the request includes a non-empty value
 for that header, the value becomes the first segment of the R2 log path:
-`<tenant-id>/<request-path>/<timestamp>_<url-hash>/request-headers.txt` (and the
-other three log files). Header names are case-insensitive, and tenant IDs use
+`<tenant-id>/<request-path>/<timestamp>_<url-hash>/request.txt` (and the
+corresponding `response.txt`). Header names are case-insensitive, and tenant IDs use
 the same path-segment sanitization as request paths: characters outside
 `a-z`, `A-Z`, `0-9`, `.`, `_`, and `-` become underscores, leading/trailing
 underscores are removed, and an empty sanitized segment becomes `root`.

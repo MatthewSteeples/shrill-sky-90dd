@@ -129,19 +129,19 @@ describe('Proxy + R2 logging worker', () => {
 
 		const urlHash = (await sha256Base64Url(incomingUrl)).slice(0, 16);
 		const prefix = `${tenantPrefix}api/invoices/2023-11-14T22-13-20.123Z_${urlHash}`;
-		expect(put).toHaveBeenCalledTimes(4);
-		for (const filename of ['request-headers', 'request-body', 'response-headers', 'response-body']) {
+		expect(put).toHaveBeenCalledTimes(2);
+		for (const filename of ['request', 'response']) {
 			expect(put).toHaveBeenCalledWith(`${prefix}/${filename}.txt`, expect.any(String), {
 				httpMetadata: { contentType: 'text/plain; charset=utf-8' },
 			});
 		}
 	});
 
-	it('does not write empty request or response body logs', async () => {
+	it('writes both logs with empty bodies', async () => {
 		const fetchMock = vi.fn(async () => new Response(null));
 		vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
 
-		const put = vi.fn(async (key: string) => ({ key }));
+		const put = vi.fn(async (key: string, value: string) => ({ key, value }));
 		const fakeBucket = { put } as unknown as R2Bucket;
 		const request = new IncomingRequest('http://incoming.test/api');
 		const ctx = createExecutionContext();
@@ -158,13 +158,36 @@ describe('Proxy + R2 logging worker', () => {
 		await waitOnExecutionContext(ctx);
 
 		expect(put).toHaveBeenCalledTimes(2);
-		const writtenKeys = put.mock.calls.map(([key]) => key);
-		expect(writtenKeys).toEqual(expect.arrayContaining([
-			expect.stringMatching(/\/request-headers\.txt$/),
-			expect.stringMatching(/\/response-headers\.txt$/),
+		expect(put.mock.calls).toEqual(expect.arrayContaining([
+			[expect.stringMatching(/\/request\.txt$/), 'GET http://incoming.test/api\r\n\r\n', expect.any(Object)],
+			[expect.stringMatching(/\/response\.txt$/), '200 OK\r\n\r\n', expect.any(Object)],
 		]));
-		expect(writtenKeys.some((key) => key.endsWith('/request-body.txt'))).toBe(false);
-		expect(writtenKeys.some((key) => key.endsWith('/response-body.txt'))).toBe(false);
+	});
+
+	it('preserves blank lines in request and response bodies', async () => {
+		const requestBody = 'first\r\n\r\nsecond';
+		const responseBody = 'third\n\nfourth';
+		vi.stubGlobal('fetch', vi.fn(async () => new Response(responseBody)));
+		const stored = new Map<string, string>();
+		const fakeBucket = {
+			put: vi.fn(async (key: string, value: string) => {
+				stored.set(key.slice(key.lastIndexOf('/') + 1), value);
+			}),
+		} as unknown as R2Bucket;
+		const ctx = createExecutionContext();
+
+		await worker.fetch(
+			new IncomingRequest('http://incoming.test/api', { method: 'POST', body: requestBody }),
+			{ UPSTREAM_BASE_URL: 'https://example.com', LOGS_BUCKET: fakeBucket, ERROR_PERCENTAGE: 0 },
+			ctx,
+		);
+		await waitOnExecutionContext(ctx);
+
+		for (const [filename, body] of [['request.txt', requestBody], ['response.txt', responseBody]]) {
+			const log = stored.get(filename);
+			expect(log).toBeDefined();
+			expect(log!.slice(log!.indexOf('\r\n\r\n') + 4)).toBe(body);
+		}
 	});
 
 	it('writes request logs while the upstream response is still pending', async () => {
@@ -182,10 +205,7 @@ describe('Proxy + R2 logging worker', () => {
 		const fakeBucket = {
 			put: vi.fn(async (key: string, value: unknown) => {
 				requestLogs.set(key, String(value ?? ''));
-				if (
-					[...requestLogs.keys()].some((item) => item.endsWith('/request-headers.txt')) &&
-					[...requestLogs.keys()].some((item) => item.endsWith('/request-body.txt'))
-				) {
+				if (key.endsWith('/request.txt')) {
 					resolveRequestLogs();
 				}
 				return { key };
@@ -210,9 +230,29 @@ describe('Proxy + R2 logging worker', () => {
 
 		expect(response.status).toBe(200);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect([...requestLogs.keys()].some((key) => key.endsWith('/request-headers.txt'))).toBe(true);
-		expect([...requestLogs.keys()].some((key) => key.endsWith('/request-body.txt'))).toBe(true);
-		expect([...requestLogs.values()]).toContain('request-body');
+		expect([...requestLogs.keys()].some((key) => key.endsWith('/request.txt'))).toBe(true);
+		expect([...requestLogs.values()].some((value) => value.endsWith('\r\n\r\nrequest-body'))).toBe(true);
+	});
+
+	it('writes the request log if the upstream request fails', async () => {
+		const error = new Error('upstream unavailable');
+		vi.stubGlobal('fetch', vi.fn(async () => { throw error; }));
+		const put = vi.fn(async (_key: string, _value: string) => ({}));
+		const ctx = createExecutionContext();
+
+		await expect(worker.fetch(
+			new IncomingRequest('http://incoming.test/api', { method: 'POST', body: 'request-body' }),
+			{ UPSTREAM_BASE_URL: 'https://example.com', LOGS_BUCKET: { put } as unknown as R2Bucket, ERROR_PERCENTAGE: 0 },
+			ctx,
+		)).rejects.toThrow('upstream unavailable');
+		await waitOnExecutionContext(ctx);
+
+		expect(put).toHaveBeenCalledTimes(1);
+		expect(put).toHaveBeenCalledWith(
+			expect.stringMatching(/\/request\.txt$/),
+			expect.stringMatching(/\r\n\r\nrequest-body$/),
+			expect.any(Object),
+		);
 	});
 
 	it.each([
@@ -264,13 +304,13 @@ describe('Proxy + R2 logging worker', () => {
 		expect([...upstreamRequest.headers]).toEqual([...request.headers]);
 		expect(await upstreamRequest.text()).toBe('request-body');
 
-		expect(put).toHaveBeenCalledTimes(4);
+		expect(put).toHaveBeenCalledTimes(2);
 		const logs = new Map(put.mock.calls.map(([key, value]) => [key.slice(key.lastIndexOf('/') + 1), value]));
-		expect(logs.get('request-headers.txt')).toContain(`POST ${request.url}`);
-		expect(logs.get('request-body.txt')).toBe('request-body');
-		expect(logs.get('response-headers.txt')).toContain(String(upstreamStatus));
-		expect(logs.get('response-headers.txt')).toContain('x-upstream: yes');
-		expect(logs.get('response-body.txt')).toBe('upstream-body');
+		expect(logs.get('request.txt')).toContain(`POST ${request.url}`);
+		expect(logs.get('request.txt')).toMatch(/\r\n\r\nrequest-body$/);
+		expect(logs.get('response.txt')).toContain(String(upstreamStatus));
+		expect(logs.get('response.txt')).toContain('x-upstream: yes');
+		expect(logs.get('response.txt')).toMatch(/\r\n\r\nupstream-body$/);
 	});
 
 	it('does not return 500 when ERROR_PERCENTAGE is 0', async () => {
@@ -311,7 +351,7 @@ describe('Proxy + R2 logging worker', () => {
 		expect(response.status).toBe(200);
 	});
 
-	it('proxies to configured upstream and writes 4 log blobs to R2', async () => {
+	it('proxies to configured upstream and writes combined request and response logs to R2', async () => {
 		const ticks = 1700000000123;
 		vi.stubGlobal('Date', class extends Date {
 			static now() {
@@ -374,20 +414,18 @@ describe('Proxy + R2 logging worker', () => {
 		const urlHash = (await sha256Base64Url(incomingUrl)).slice(0, 16);
 		const prefix = `${readable}/2023-11-14T22-13-20.123Z_${urlHash}`;
 
-		expect((fakeBucket as any).put).toHaveBeenCalledTimes(4);
+		expect((fakeBucket as any).put).toHaveBeenCalledTimes(2);
 		const keys = Array.from(stored.keys()).sort();
 		expect(keys).toEqual([
-			`${prefix}/request-body.txt`,
-			`${prefix}/request-headers.txt`,
-			`${prefix}/response-body.txt`,
-			`${prefix}/response-headers.txt`,
+			`${prefix}/request.txt`,
+			`${prefix}/response.txt`,
 		]);
 
-		expect(stored.get(`${prefix}/request-headers.txt`)).toContain(`POST ${incomingUrl}`);
-		expect(stored.get(`${prefix}/request-headers.txt`)).toContain('x-req: abc');
-		expect(stored.get(`${prefix}/request-body.txt`)).toContain('\"hello\":\"world\"');
-		expect(stored.get(`${prefix}/response-headers.txt`)).toContain('201');
-		expect(stored.get(`${prefix}/response-headers.txt`)).toContain('x-upstream: yes');
-		expect(stored.get(`${prefix}/response-body.txt`)).toBe('upstream-ok');
+		expect(stored.get(`${prefix}/request.txt`)).toContain(`POST ${incomingUrl}`);
+		expect(stored.get(`${prefix}/request.txt`)).toContain('x-req: abc');
+		expect(stored.get(`${prefix}/request.txt`)).toMatch(/\r\n\r\n\{"hello":"world"\}$/);
+		expect(stored.get(`${prefix}/response.txt`)).toContain('201');
+		expect(stored.get(`${prefix}/response.txt`)).toContain('x-upstream: yes');
+		expect(stored.get(`${prefix}/response.txt`)).toMatch(/\r\n\r\nupstream-ok$/);
 	});
 });
